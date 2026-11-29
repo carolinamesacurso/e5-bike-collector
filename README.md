@@ -2,7 +2,7 @@
 
 Members: **A** = (Carolina Mesa, carolinamesacurso) · **B** = (Paula Vargas, paulavargas09)
 
-Project board: ([link](https://github.com/carolinamesacurso/e5-bike-collector)) · Merged pull requests: (link to the Pull requests tab with the filter `is:pr is:merged`)
+Project board: ([link](https://github.com/carolinamesacurso/e5-bike-collector)) · Merged pull requests: ([link to the Pull requests tab with the filter `is:pr is:merged`](https://github.com/carolinamesacurso/e5-bike-collector/pulls?q=is%3Apr+state%3Amerged))
 
 ## 1. How to run
 
