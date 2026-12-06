@@ -21,13 +21,14 @@ from pathlib import Path
 import requests
 from sqlalchemy import create_engine, text
 from sqlalchemy.exc import SQLAlchemyError
-
+from datetime import datetime, timezone
 
 # --------------------------------------------------
 # 1. CONFIGURATION
 # --------------------------------------------------
 
 BASE_DIR = Path(__file__).resolve().parent
+# Variables de entorno necesarias para conectar con GBFS y PostgreSQL.
 
 GBFS_URL = os.getenv("GBFS_URL")
 DATABASE_URL = os.getenv("DATABASE_URL")
@@ -35,13 +36,19 @@ EVERY_SECONDS = int(os.getenv("EVERY_SECONDS", "300"))
 
 SCHEMA_PATH = BASE_DIR / "schema.sql"
 
+# Tiempo máximo de espera para las peticiones HTTP (en segundos).
+
 REQUEST_TIMEOUT = 10
+
+# Tiempo de espera entre intentos de conexión a PostgreSQL (en segundos).
+
 DATABASE_RETRY_SECONDS = 5
 
 
 # --------------------------------------------------
 # 2. LOGGING : configura el registro de actividad y escribe en el archivo collector.log dentro del directorio logs.
 # filename: registra mensajes informativos y avisos o errores de mayor gravedad.
+# crea el logger que utilizaremos para registrar los eventos del programa.
 # --------------------------------------------------
 
 LOG_DIR = BASE_DIR / "logs"
@@ -82,10 +89,36 @@ INSERT = text("""
         capacity = EXCLUDED.capacity
 """)
 
+#station_status: registra el estado de las estaciones en la tabla station_status.
+#evita guardar dos veces el mismo estado de una estación en el mismo instante.
+
+INSERT_STATUS = text("""
+    INSERT INTO station_status (
+        station_id,
+        last_reported,
+        num_bikes_available,
+        num_docks_available,
+        is_renting,
+        is_returning
+    )
+    VALUES (
+        :station_id,
+        :last_reported,
+        :num_bikes_available,
+        :num_docks_available,
+        :is_renting,
+        :is_returning
+    )
+    ON CONFLICT (station_id, last_reported)
+    DO NOTHING
+""")
+
 
 # --------------------------------------------------
 # 4. WAIT FOR DATABASE
 # Para ejecutar el collector , primero debemos asegurarnos de que la base de datos esté disponible.
+# Si la conexión falla, registra el error, espera unos segundos
+# y vuelve a intentarlo hasta conseguir conectarse.
 # --------------------------------------------------
 
 def wait_for_database(engine):
@@ -94,7 +127,7 @@ def wait_for_database(engine):
     while True:
         try:
             with engine.connect() as connection:
-                connection.execute(text("SELECT 1"))
+                connection.execute(text("SELECT 1")) #comprueba que la conexión funciona.
 
             logger.info("Database connection established.")
             return
@@ -136,6 +169,8 @@ def create_tables(engine):
 # 6. READ GBFS FEED URLS
 # Nos devuelve cada url que tiene en gbfs.json, y nos aseguramos de que la url de station_information esté presente.
 # Extraemos de la variable feeds en gbfs.json, el nombre y la url de cada feed, y lo guardamos en un diccionario.
+# Comprueba que están disponibles los feeds necesarios:
+# station_information y station_status.
 # --------------------------------------------------
 
 def get_feed_urls(url):
@@ -166,6 +201,9 @@ def get_feed_urls(url):
 
     if "station_information" not in feed_urls:
         raise ValueError("station_information feed not found.")
+    
+    if "station_status" not in feed_urls:
+        raise ValueError("station_status feed not found.")
 
     return feed_urls
 
@@ -211,9 +249,56 @@ def load_stations(engine, url):
         result.rowcount
     )
 
+# Descarga y almacena los estados de las estaciones.
+# Convierte last_reported de timestamp Unix a fecha con zona horaria UTC
+# y los valores numéricos de is_renting e is_returning a booleanos.
+# Devuelve el número de registros recibidos, insertados y el TTL del feed.
+
+def load_station_status(engine, url):
+    """Download and store the station status information."""
+
+    response = requests.get(
+        url,
+        headers={"User-Agent": "sbd-course-collector"},
+        timeout=REQUEST_TIMEOUT
+    )
+
+    response.raise_for_status()
+
+    feed = response.json()
+    data = feed["data"]
+
+    statuses = data["stations"]
+    ttl = feed["ttl"]
+
+    rows = [
+        {
+            "station_id": str(status["station_id"]),
+            "last_reported": datetime.fromtimestamp(
+                status["last_reported"],
+                tz=timezone.utc
+            ),            
+            "num_bikes_available": status["num_bikes_available"],
+            "num_docks_available": status["num_docks_available"],
+            "is_renting": bool(status["is_renting"]),
+            "is_returning": bool(status["is_returning"])
+        }
+        for status in statuses
+    ]
+
+    with engine.begin() as connection:
+        result = connection.execute(INSERT_STATUS, rows)
+
+    return len(rows), result.rowcount, ttl
 
 # --------------------------------------------------
 # 8. MAIN : llama a las funciones en el orden correcto para inicializar la base de datos y cargar la información de las estaciones.
+# Comprueba la configuración, espera a que PostgreSQL esté disponible,
+# crea las tablas y obtiene las URL de los feeds GBFS.
+# Carga la información de las estaciones al arrancar y después
+# inicia un bucle continuo para recoger sus estados periódicamente.
+# También actualiza la información de las estaciones cada hora,
+# registra los resultados y errores de cada ronda y respeta el TTL.
 # --------------------------------------------------
 
 def main():
@@ -238,7 +323,7 @@ def main():
         # Read the feed URLs from gbfs.json.
         feed_urls = get_feed_urls(GBFS_URL)
 
-        # Load station information.
+        # Load station information at startup.
         load_stations(
             engine,
             feed_urls["station_information"]
@@ -246,17 +331,60 @@ def main():
 
         logger.info("Collector initialization completed.")
 
-    except Exception:
-        logger.exception("Collector initialization failed.")
-        raise
+        # Record when stations were last updated.
+        last_station_update = time.time()
+
+        # Start the continuous collection loop.
+        while True:
+
+            received = 0
+            inserted = 0
+            errors = 0
+            ttl = EVERY_SECONDS
+
+            try:
+                # Collect and save station status.
+                received, inserted, ttl = load_station_status(
+                    engine,
+                    feed_urls["station_status"]
+                )
+
+            except Exception:
+                errors += 1
+                logger.exception("Error collecting station status.")
+
+            # Update station information once an hour.
+            if time.time() - last_station_update >= 3600:
+
+                try:
+                    load_stations(
+                        engine,
+                        feed_urls["station_information"]
+                    )
+
+                    last_station_update = time.time()
+
+                except Exception:
+                    errors += 1
+                    logger.exception("Error updating stations.")
+
+            # Write one summary line for this round.
+            logger.info(
+                "Round completed: received=%s inserted=%s errors=%s",
+                received,
+                inserted,
+                errors
+            )
+
+            # Wait at least EVERY_SECONDS and respect the feed TTL.
+            wait_seconds = max(EVERY_SECONDS, ttl)
+
+            time.sleep(wait_seconds)
 
     finally:
         engine.dispose()
 
 
-# --------------------------------------------------
-# 9. ENTRY POINT
-# --------------------------------------------------
-
 if __name__ == "__main__":
     main()
+
