@@ -46,6 +46,14 @@ Project board: ([link](https://github.com/carolinamesacurso/e5-bike-collector)) 
 
 (The tables of `schema.sql` and **why** you chose the primary key of `station_status`.)
 
+La clave primaria de station_status es una clave compuesta de dos columnas (station_id y last_reported).
+
+Esta combinación garantiza que una misma estación pueda tener múltiples instancias a lo largo del tiempo, evitando que se almacenen datos duplicadas de una misma estación en el mismo momento.
+
+Utilizar solo station_id no sería suficiente, ya que cada estación necesita almacenar varios registros históricos de su estado y con este método solo lograríamos guardar un registro por estación.
+
+La columna last_reported se almacena como TIMESTAMPTZ para representar la fecha y hora de cada momento, en lugar de almacenar el timestamp Unix como un valor numérico , esto para tener una mejor interpretación del dato.
+
 ## 4. Docker
 
 (How the collector runs in Docker, what happens after an error or a reboot, where the data and the log are.)
