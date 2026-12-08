@@ -196,6 +196,11 @@ principalmente para resolver dudas sobre Docker, Git y las
 funciones de ventana de SQL. También lo utilicé para revisar
 el código, interpretar los errores y organizar la documentación.
 
+En el caso de la creación de diferentes scripts .py como collector
+, se ha utilizado la ia para poder buscar documentación y código de ejemplo .
+
+También se ha utilizado para resolver errores a la hora de insertar registros en station_status con collector.py .
+
 Para comprobar los resultados, ejecuté las consultas SQL
 directamente en PostgreSQL y revisé los datos obtenidos.
 También comprobé el funcionamiento del recolector y revisé
